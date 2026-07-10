@@ -240,38 +240,87 @@ function Apply-BranchFilter {
     if ($branchBox.SelectedIndex -lt 0 -and $branchBox.Items.Count -eq 1) { $branchBox.SelectedIndex = 0 }
 }
 
-function Refresh-Branches([bool]$Fetch = $true) {
+# 读本地已有的远程分支引用（不联网、秒回——fetch 的结果本来就缓存在 refs/remotes/origin 里）
+function Read-BranchData([string]$Repo) {
+    $raw = (Invoke-Git $Repo @('for-each-ref', 'refs/remotes/origin', '--sort=-committerdate', '--format=%(refname:strip=3)|%(committerdate:short)')) -split "`r`n"
+    @(foreach ($line in $raw) {
+        if (-not $line) { continue }
+        $parts = $line -split '\|', 2
+        if ($parts[0] -eq 'HEAD') { continue }
+        [pscustomobject]@{ Name = $parts[0]; Date = $parts[1] }
+    })
+}
+
+# 切项目/刷新：先用本地缓存秒出分支列表，fetch 丢后台跑，回来有变化再更新列表（界面不卡）
+function Refresh-Branches([bool]$Fetch = $true, [bool]$ForceFetch = $false) {
     $repo = Get-SelectedRepo
     if (-not $repo) { return }
     $name = $projectBox.SelectedItem
-    $form.UseWaitCursor = $true
-    try {
-        if ($Fetch) {
-            Add-Log "[$name] git fetch --prune ..."
-            $out = Invoke-Git $repo @('fetch', '--prune')
-            if ($out) { Add-Log $out }
-            if ($script:GitExit -ne 0) { Add-Log '!! fetch 失败，分支列表可能不是最新（检查网络/VPN）' }
-        }
-        $current = Invoke-Git $repo @('rev-parse', '--abbrev-ref', 'HEAD')
-        $lblCurrent.Text = "当前分支：$current"
-        $script:CurrentBranch = $current
-        $raw = (Invoke-Git $repo @('for-each-ref', 'refs/remotes/origin', '--sort=-committerdate', '--format=%(refname:strip=3)|%(committerdate:short)')) -split "`r`n"
-        $script:AllBranches = @(foreach ($line in $raw) {
-            if (-not $line) { continue }
-            $parts = $line -split '\|', 2
-            if ($parts[0] -eq 'HEAD') { continue }
-            [pscustomobject]@{ Name = $parts[0]; Date = $parts[1] }
-        })
-        Apply-BranchFilter
-        if ($script:AllBranches.Count -eq 0) {
-            Add-Log "[$name] !! 没有找到 origin 远程分支"
-        } else {
-            Add-Log ("[{0}] 共 {1} 个远程分支，当前在 {2}" -f $name, $script:AllBranches.Count, $current)
-        }
-    } finally {
-        $form.UseWaitCursor = $false
+    $current = Invoke-Git $repo @('rev-parse', '--abbrev-ref', 'HEAD')
+    $lblCurrent.Text = "当前分支：$current"
+    $script:CurrentBranch = $current
+    $script:AllBranches = Read-BranchData $repo
+    Apply-BranchFilter
+    if ($script:AllBranches.Count -eq 0) {
+        Add-Log "[$name] 本地还没有远程分支记录，等后台 fetch 拉回来"
+    } else {
+        Add-Log ("[{0}] 共 {1} 个远程分支（本地缓存），当前在 {2}" -f $name, $script:AllBranches.Count, $current)
     }
+    if ($Fetch) { Start-BackgroundFetch $repo $name $ForceFetch }
 }
+
+# ---------- 后台 fetch：Job 跑网络请求，Timer 轮询结果；同一项目 fetch 成功后 N 秒内不重复
+# ---------- （N = config 的 fetchTtlSec，默认 60；点「刷新」按钮无视间隔强制 fetch） ----------
+$script:FetchJobs = @{}    # 项目名 -> 正在跑的 Job
+$script:LastFetch = @{}    # 项目名 -> 上次 fetch 成功时间
+
+function Start-BackgroundFetch([string]$Repo, [string]$Name, [bool]$Force = $false) {
+    if ($SmokeTest) { return }
+    if ($script:FetchJobs.ContainsKey($Name)) { return }
+    $ttl = 60
+    try { if ([int]$script:Config.fetchTtlSec -gt 0) { $ttl = [int]$script:Config.fetchTtlSec } } catch {}
+    if (-not $Force -and $script:LastFetch.ContainsKey($Name) -and ((Get-Date) - $script:LastFetch[$Name]).TotalSeconds -lt $ttl) {
+        Add-Log "[$Name] ${ttl} 秒内刚 fetch 过，跳过（点「刷新」可强制）"
+        return
+    }
+    Add-Log "[$Name] 后台 git fetch --prune ..."
+    $script:FetchJobs[$Name] = Start-Job -ScriptBlock {
+        $o = & git -C $using:Repo fetch --prune 2>&1 | ForEach-Object { "$_" }
+        [pscustomobject]@{ Exit = $LASTEXITCODE; Out = (($o -join "`r`n").Trim()) }
+    }
+    $script:FetchTimer.Start()
+}
+
+$script:FetchTimer = New-Object System.Windows.Forms.Timer
+$script:FetchTimer.Interval = 500
+$script:FetchTimer.add_Tick({
+    $done = @($script:FetchJobs.Keys | Where-Object { $script:FetchJobs[$_].State -ne 'Running' })
+    foreach ($name in $done) {
+        $job = $script:FetchJobs[$name]
+        $script:FetchJobs.Remove($name)
+        $r = $null
+        try { $r = Receive-Job $job -ErrorAction SilentlyContinue } catch {}
+        Remove-Job $job -Force -ErrorAction SilentlyContinue
+        if (-not $r -or $r.Exit -ne 0) {
+            Add-Log "[$name] !! 后台 fetch 失败，分支列表可能不是最新（检查网络/VPN）"
+            if ($r -and $r.Out) { Add-Log $r.Out }
+            continue
+        }
+        $script:LastFetch[$name] = Get-Date
+        if ("$($projectBox.SelectedItem)" -ne $name) { Add-Log "[$name] 后台 fetch 完成"; continue }
+        # 还停在这个项目：对比新旧数据，有变化才动列表，并保住用户当前选中的分支
+        $new = Read-BranchData (Get-SelectedRepo)
+        $oldSig = @($script:AllBranches | ForEach-Object { "$($_.Name)|$($_.Date)" }) -join "`n"
+        $newSig = @($new | ForEach-Object { "$($_.Name)|$($_.Date)" }) -join "`n"
+        if ($oldSig -eq $newSig) { Add-Log "[$name] 后台 fetch 完成：分支无变化"; continue }
+        $sel = Get-SelectedBranch
+        $script:AllBranches = $new
+        Apply-BranchFilter
+        if ($sel) { Select-BranchByName $sel }
+        Add-Log ("[{0}] 后台 fetch 完成：分支有更新，列表已刷新（共 {1} 个）" -f $name, $new.Count)
+    }
+    if ($script:FetchJobs.Count -eq 0) { $script:FetchTimer.Stop() }
+})
 
 # 有本地修改时的选择弹窗，返回 stash / discard / keep / cancel（Verb=拉取/切换，只影响文案）
 function Show-DirtyDialog {
@@ -454,6 +503,8 @@ $script:AIPromptGen = if ($script:Config.PSObject.Properties['aiPromptGen'] -and
     '下面是一次 git 提交前的 status 和 diff。请用中文写提交信息：第一行不超过50字，格式「模块: 概括改动」；改动点多时可换行补最多3条要点。只输出提交信息本身，不要解释、不要 markdown 代码块。' }
 $script:AIPromptCheck = if ($script:Config.PSObject.Properties['aiPromptCheck'] -and $script:Config.aiPromptCheck) { $script:Config.aiPromptCheck } else {
     '下面是一次 git 提交前的 status 和 diff。请检查：1) 调试残留（console.log、fmt.Println、临时注释、[本地调试临时] 标记）；2) 不该提交的文件（配置文件、日志、编译产物、node_modules）；3) 明显的代码问题。用中文简短列出发现和对应文件，没问题就只说「未发现明显问题」。' }
+$script:AIPromptResolve = if ($script:Config.PSObject.Properties['aiPromptResolve'] -and $script:Config.aiPromptResolve) { $script:Config.aiPromptResolve } else {
+    '下面是一个产生 git 合并冲突的文件完整内容。<<<<<<< 到 ======= 之间是「{OURS}」分支的版本，======= 到 >>>>>>> 之间是「{THEIRS}」分支的版本。请理解两边改动的意图，把每个冲突块合并成正确的最终代码，输出整个文件的最终内容。只输出文件内容本身，不要解释、不要 markdown 代码块围栏。' }
 
 # 取单个文件的改动内容（工作区 vs HEAD），入参是 git status --porcelain 的一行
 function Get-FileDiff {
@@ -818,6 +869,7 @@ function Invoke-SyncMerge {
         $out = Invoke-Git $repo @('fetch', '--prune')
         if ($out) { Add-Log $out }
         if ($script:GitExit -ne 0) { Add-Log '!! fetch 失败，已中止（检查网络/VPN）'; return }
+        $script:LastFetch[$name] = Get-Date
         $commits = Invoke-Git $repo @('log', "HEAD..origin/$srcBranch", '--oneline')
         if (-not $commits) { Add-Log "[$name] origin/$srcBranch 没有 $current 缺的新提交，不需要同步"; return }
         $stat = Invoke-Git $repo @('diff', "HEAD...origin/$srcBranch", '--stat')
@@ -832,11 +884,19 @@ function Invoke-SyncMerge {
         $out = Invoke-Git $repo @('merge', "origin/$srcBranch")
         if ($out) { Add-Log $out }
         if ($script:GitExit -ne 0) {
-            Add-Log '!! 同步有冲突，自动回退（git merge --abort），当前分支没被改动'
-            $null = Invoke-Git $repo @('merge', '--abort')
-            if ($stashed) { Restore-Stash $repo $name }
-            Add-Log "[$name] 冲突要手动处理：命令行在 $current 上执行 git merge origin/$srcBranch，按 32 号文档 §4.2 解决"
-            return
+            if ($out -notmatch 'CONFLICT') {
+                Add-Log '!! 同步失败（非冲突原因），已回退'
+                $null = Invoke-Git $repo @('merge', '--abort')
+                if ($stashed) { Restore-Stash $repo $name }
+                return
+            }
+            Add-Log "!! 同步产生冲突，弹出处理窗（绿=$current / 蓝=origin/$srcBranch）"
+            if ((Show-ConflictDialog $repo $name $current "origin/$srcBranch") -ne 'resolved') {
+                Add-Log "[$name] 已放弃同步并回退"
+                if ($stashed) { Restore-Stash $repo $name }
+                return
+            }
+            Add-Log "[$name] √ 冲突已解决，同步合并提交完成"
         }
         if ($stashed) { Restore-Stash $repo $name }
         Add-Log "[$name] √ 已把 origin/$srcBranch 同步进 $current（本地）。想推到远端备份就点「提交 / 推送当前分支」"
@@ -942,7 +1002,409 @@ function Show-StashDialog {
     [void]$dlg.ShowDialog($form)
 }
 
-# 合并主流程：当前分支 → 所选分支。没冲突一路走完，出冲突自动回退
+# ---------- 冲突处理窗 ----------
+function Get-ConflictFiles {
+    param([string]$Repo)
+    @((Invoke-Git $Repo @('diff', '--name-only', '--diff-filter=U')) -split "`r`n" | Where-Object { $_ })
+}
+
+function Short-Branch([string]$B) {
+    if ($B.Length -gt 16) { '…' + $B.Substring($B.Length - 15) } else { $B }
+}
+
+# 把 diff 文本按 +绿 -红 @@蓝 着色写进指定 RichTextBox
+function Write-ColoredDiff {
+    param($Rtb, [string[]]$Lines)
+    $n = 0
+    foreach ($line in $Lines) {
+        $n++
+        if ($n -gt 4000) { break }
+        $color = [System.Drawing.Color]::Black
+        if ($line -match '^(diff --git|index |--- |\+\+\+ )') { $color = [System.Drawing.Color]::Gray }
+        elseif ($line -match '^@@') { $color = [System.Drawing.Color]::SteelBlue }
+        elseif ($line -match '^\+') { $color = [System.Drawing.Color]::FromArgb(0, 128, 0) }
+        elseif ($line -match '^-') { $color = [System.Drawing.Color]::Firebrick }
+        $Rtb.SelectionStart = $Rtb.TextLength
+        $Rtb.SelectionColor = $color
+        $Rtb.AppendText($line + "`r`n")
+    }
+    if ($Lines.Count -gt 4000) { $Rtb.AppendText("...(共 $($Lines.Count) 行，截断显示)") }
+}
+
+# 显示选中文件：未解决 → 冲突标记着色（绿=ours 蓝=theirs）；已解决(√) → 最终改动 diff
+function Show-ConflictFile {
+    $item = $script:CfList.SelectedItem
+    $rtb = $script:CfView
+    $rtb.Clear()
+    if (-not $item -or "$item" -like '（*') { return }
+
+    if ("$item" -like '√ *') {
+        # 已解决：显示这个文件相对当前分支(ours)的最终改动，供最后确认
+        $file = "$item".Substring(2)
+        $rtb.SelectionColor = [System.Drawing.Color]::Gray
+        $rtb.AppendText("== $file 已解决。以下是它进入合并提交的最终改动（相对 $($script:CfOurs)）==`r`n")
+        $diff = @((Invoke-Git $script:CfRepo @('diff', '--cached', '--', $file)) -split "`r`n")
+        if (-not ($diff | Where-Object { $_ })) {
+            $rtb.AppendText('(和当前分支没有差异——解决时选择了 ours 版本)')
+        } else {
+            Write-ColoredDiff $rtb $diff
+        }
+        $rtb.SelectionStart = 0
+        $rtb.ScrollToCaret()
+        return
+    }
+
+    $file = $item
+    $full = Join-Path $script:CfRepo $file
+    if (-not (Test-Path $full)) { $rtb.Text = "(文件不存在，可能是删除/改名冲突: $file)"; return }
+    $lines = @(Get-Content $full)
+    $zone = ''
+    $n = 0
+    foreach ($line in $lines) {
+        $n++
+        if ($n -gt 4000) { break }
+        $color = [System.Drawing.Color]::Black
+        if ($line -match '^<{7}') { $zone = 'ours'; $color = [System.Drawing.Color]::DarkGreen }
+        elseif ($line -match '^={7}$') { $zone = 'theirs'; $color = [System.Drawing.Color]::Gray }
+        elseif ($line -match '^>{7}') { $zone = ''; $color = [System.Drawing.Color]::DarkBlue }
+        elseif ($zone -eq 'ours') { $color = [System.Drawing.Color]::FromArgb(0, 128, 0) }
+        elseif ($zone -eq 'theirs') { $color = [System.Drawing.Color]::SteelBlue }
+        $rtb.SelectionStart = $rtb.TextLength
+        $rtb.SelectionColor = $color
+        $rtb.AppendText($line + "`r`n")
+    }
+    if ($lines.Count -gt 4000) { $rtb.AppendText("...(共 $($lines.Count) 行，截断显示)") }
+    $rtb.SelectionStart = 0
+    $rtb.ScrollToCaret()
+}
+
+function Refresh-ConflictList {
+    $script:CfList.Items.Clear()
+    $files = Get-ConflictFiles $script:CfRepo
+    foreach ($f in $files) { [void]$script:CfList.Items.Add($f) }
+    # 本次合并里已解决的文件保留在列表里打 √，点击可查看最终改动
+    $resolved = @($script:CfAllFiles | Where-Object { $files -notcontains $_ })
+    foreach ($f in $resolved) { [void]$script:CfList.Items.Add("√ $f") }
+    if ($files.Count -eq 0) {
+        [void]$script:CfList.Items.Add('（全部解决：点 √ 文件或「查看全部最终改动」确认，再完成合并提交）')
+        $script:CfBtnDone.Enabled = $true
+        if ($resolved.Count -gt 0) { $script:CfList.SelectedIndex = 0 } else { $script:CfView.Clear() }
+    } else {
+        $script:CfBtnDone.Enabled = $false
+        $script:CfList.SelectedIndex = 0
+    }
+}
+
+# 整文件取某一边：Side=ours/theirs，Files=文件列表
+function Resolve-ConflictSide {
+    param([string]$Side, [string[]]$Files)
+    foreach ($f in $Files) {
+        Add-Log "git checkout --$Side -- $f"
+        $out = Invoke-Git $script:CfRepo @('checkout', "--$Side", '--', $f)
+        if ($out) { Add-Log $out }
+        if ($script:GitExit -ne 0) { Add-Log "!! $f 取 $Side 失败（可能是删除/改名冲突），请手动处理"; continue }
+        $null = Invoke-Git $script:CfRepo @('add', '--', $f)
+    }
+    Refresh-ConflictList
+}
+
+# AI 结果预览弹窗，返回 $true=应用
+function Show-ApplyDialog {
+    param([string]$Title, [string]$Text)
+    $script:ApplyOk = $false
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = $Title
+    $dlg.ClientSize = New-Object System.Drawing.Size(860, 560)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.MinimizeBox = $false
+    $dlg.Font = $form.Font
+    $script:ApplyDlg = $dlg
+    $box = New-Object System.Windows.Forms.TextBox
+    $box.Multiline = $true
+    $box.ReadOnly = $true
+    $box.ScrollBars = 'Both'
+    $box.WordWrap = $false
+    $box.Font = New-Object System.Drawing.Font('Consolas', 9)
+    $box.Location = New-Object System.Drawing.Point(12, 12)
+    $box.Size = New-Object System.Drawing.Size(836, 498)
+    $box.Anchor = 'Top,Bottom,Left,Right'
+    $box.Text = $Text
+    $btnApply = New-Object System.Windows.Forms.Button
+    $btnApply.Text = '应用到文件'
+    $btnApply.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+    $btnApply.Location = New-Object System.Drawing.Point(12, 520)
+    $btnApply.Size = New-Object System.Drawing.Size(130, 30)
+    $btnApply.Anchor = 'Bottom,Left'
+    $btnApply.add_Click({ $script:ApplyOk = $true; $script:ApplyDlg.Close() })
+    $btnNo = New-Object System.Windows.Forms.Button
+    $btnNo.Text = '取消'
+    $btnNo.Location = New-Object System.Drawing.Point(766, 520)
+    $btnNo.Size = New-Object System.Drawing.Size(82, 30)
+    $btnNo.Anchor = 'Bottom,Right'
+    $btnNo.add_Click({ $script:ApplyDlg.Close() })
+    $dlg.Controls.AddRange(@($box, $btnApply, $btnNo))
+    [void]$dlg.ShowDialog($form)
+    return $script:ApplyOk
+}
+
+# AI 分析选中的冲突文件，给出最终代码；预览确认后写回并 git add
+function Invoke-AIResolveFile {
+    $file = $script:CfList.SelectedItem
+    if (-not $file -or "$file" -like '（*') { return }
+    $full = Join-Path $script:CfRepo $file
+    if (-not (Test-Path $full)) { return }
+    $raw = Get-Content $full -Raw
+    if ($raw.Length -gt 60000) {
+        [void][System.Windows.Forms.MessageBox]::Show('文件超过 6 万字符，AI 处理不了，请用整文件二选一或手动解决', '提示', 'OK', 'Warning')
+        return
+    }
+    $prompt = $script:AIPromptResolve.Replace('{OURS}', $script:CfOurs).Replace('{THEIRS}', $script:CfTheirs)
+    $script:CfDlg.UseWaitCursor = $true
+    $script:CfBtnAI.Enabled = $false
+    $script:CfBtnAI.Text = 'AI 分析中...'
+    try {
+        $r = Invoke-AIText $raw $prompt
+        if (-not $r) {
+            [void][System.Windows.Forms.MessageBox]::Show('AI 调用失败（检查左上角 AI 状态标志）', '提示', 'OK', 'Warning')
+            return
+        }
+        # 剥掉 AI 可能加的 markdown 围栏
+        $lines = @($r -split "`r`n")
+        if ($lines.Count -gt 2 -and $lines[0] -match '^```') { $lines = $lines[1..($lines.Count - 1)] }
+        if ($lines.Count -gt 1 -and $lines[-1] -match '^```') { $lines = $lines[0..($lines.Count - 2)] }
+        $r = ($lines -join "`r`n").Trim()
+        if (-not $r -or $r -match '(?m)^(<{7}|={7}$|>{7})') {
+            Add-Log "!! [$file] AI 输出为空或仍含冲突标记，未应用"
+            [void][System.Windows.Forms.MessageBox]::Show('AI 输出不合格（空或仍含冲突标记），未应用，请手动处理', '提示', 'OK', 'Warning')
+            return
+        }
+        if (-not (Show-ApplyDialog "AI 给出的最终代码：$file（确认无误再应用）" $r)) { Add-Log "[$file] 已取消应用 AI 结果"; return }
+        # 保留原文件的 BOM 状态写回
+        $bytes = [IO.File]::ReadAllBytes($full)
+        $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF
+        [IO.File]::WriteAllText($full, $r, [System.Text.UTF8Encoding]::new($hasBom))
+        $null = Invoke-Git $script:CfRepo @('add', '--', $file)
+        Add-Log "√ [$file] 已应用 AI 合并结果并标记解决"
+        Refresh-ConflictList
+    } finally {
+        $script:CfDlg.UseWaitCursor = $false
+        $script:CfBtnAI.Enabled = $true
+        $script:CfBtnAI.Text = 'AI 解决此文件'
+    }
+}
+
+# 冲突处理主窗，返回 'resolved'（已完成合并提交）或 'aborted'（已回退）
+function Show-ConflictDialog {
+    param([string]$Repo, [string]$Name, [string]$Ours, [string]$Theirs)
+    $script:CfRepo = $Repo
+    $script:CfOurs = $Ours
+    $script:CfTheirs = $Theirs
+    $script:CfResult = 'aborted'
+    $script:CfAllFiles = Get-ConflictFiles $Repo
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "「$Name」合并冲突处理"
+    $dlg.ClientSize = New-Object System.Drawing.Size(900, 640)
+    $dlg.MinimumSize = New-Object System.Drawing.Size(760, 520)
+    $dlg.StartPosition = 'CenterParent'
+    $dlg.MinimizeBox = $false
+    $dlg.Font = $form.Font
+    $script:CfDlg = $dlg
+
+    $tip = New-Object System.Windows.Forms.Label
+    $tip.Text = "绿色 = $Ours（当前所在，ours）；蓝色 = $Theirs（要合入的，theirs）。左边选文件逐个处理；已解决的文件带 √，点击可查看最终改动，提交前可「查看全部最终改动」做最后确认。"
+    $tip.AutoSize = $true
+    $tip.MaximumSize = New-Object System.Drawing.Size(876, 0)
+    $tip.Location = New-Object System.Drawing.Point(12, 8)
+
+    $list = New-Object System.Windows.Forms.ListBox
+    $list.Font = New-Object System.Drawing.Font('Consolas', 9)
+    $list.Location = New-Object System.Drawing.Point(12, 56)
+    $list.Size = New-Object System.Drawing.Size(236, 532)
+    $list.IntegralHeight = $false
+    $list.HorizontalScrollbar = $true
+    $list.Anchor = 'Top,Bottom,Left'
+    $script:CfList = $list
+    $list.add_SelectedIndexChanged({ Show-ConflictFile })
+
+    $rtb = New-Object System.Windows.Forms.RichTextBox
+    $rtb.ReadOnly = $true
+    $rtb.DetectUrls = $false
+    $rtb.WordWrap = $false
+    $rtb.ScrollBars = 'Both'
+    $rtb.Font = New-Object System.Drawing.Font('Consolas', 9)
+    $rtb.BackColor = [System.Drawing.Color]::White
+    $rtb.Location = New-Object System.Drawing.Point(260, 56)
+    $rtb.Size = New-Object System.Drawing.Size(628, 430)
+    $rtb.Anchor = 'Top,Bottom,Left,Right'
+    $script:CfView = $rtb
+
+    $btnOursF = New-Object System.Windows.Forms.Button
+    $btnOursF.Text = "此文件用 $(Short-Branch $Ours)"
+    $btnOursF.Location = New-Object System.Drawing.Point(260, 502)
+    $btnOursF.Size = New-Object System.Drawing.Size(200, 30)
+    $btnOursF.Anchor = 'Bottom,Left'
+    $btnOursF.add_Click({
+        $f = $script:CfList.SelectedItem
+        if ($f -and "$f" -notlike '（*') { Resolve-ConflictSide 'ours' @($f) }
+    })
+
+    $btnTheirsF = New-Object System.Windows.Forms.Button
+    $btnTheirsF.Text = "此文件用 $(Short-Branch $Theirs)"
+    $btnTheirsF.Location = New-Object System.Drawing.Point(474, 502)
+    $btnTheirsF.Size = New-Object System.Drawing.Size(200, 30)
+    $btnTheirsF.Anchor = 'Bottom,Left'
+    $btnTheirsF.add_Click({
+        $f = $script:CfList.SelectedItem
+        if ($f -and "$f" -notlike '（*') { Resolve-ConflictSide 'theirs' @($f) }
+    })
+
+    $btnAI = New-Object System.Windows.Forms.Button
+    $btnAI.Text = 'AI 解决此文件'
+    $btnAI.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+    $btnAI.Location = New-Object System.Drawing.Point(688, 502)
+    $btnAI.Size = New-Object System.Drawing.Size(200, 30)
+    $btnAI.Anchor = 'Bottom,Left'
+    $script:CfBtnAI = $btnAI
+    $btnAI.add_Click({ Invoke-AIResolveFile })
+    if (-not $script:AIAvailable) { $btnAI.Enabled = $false; $btnAI.Text = 'AI 不可用' }
+
+    $btnOursAll = New-Object System.Windows.Forms.Button
+    $btnOursAll.Text = "全部用 $(Short-Branch $Ours)"
+    $btnOursAll.Location = New-Object System.Drawing.Point(260, 548)
+    $btnOursAll.Size = New-Object System.Drawing.Size(150, 30)
+    $btnOursAll.Anchor = 'Bottom,Left'
+    $btnOursAll.add_Click({
+        $files = Get-ConflictFiles $script:CfRepo
+        if ($files.Count -gt 0) { Resolve-ConflictSide 'ours' $files }
+    })
+
+    $btnTheirsAll = New-Object System.Windows.Forms.Button
+    $btnTheirsAll.Text = "全部用 $(Short-Branch $Theirs)"
+    $btnTheirsAll.Location = New-Object System.Drawing.Point(418, 548)
+    $btnTheirsAll.Size = New-Object System.Drawing.Size(150, 30)
+    $btnTheirsAll.Anchor = 'Bottom,Left'
+    $btnTheirsAll.add_Click({
+        $files = Get-ConflictFiles $script:CfRepo
+        if ($files.Count -gt 0) { Resolve-ConflictSide 'theirs' $files }
+    })
+
+    $btnDone = New-Object System.Windows.Forms.Button
+    $btnDone.Text = '完成合并提交'
+    $btnDone.Font = New-Object System.Drawing.Font('Microsoft YaHei UI', 9, [System.Drawing.FontStyle]::Bold)
+    $btnDone.Location = New-Object System.Drawing.Point(586, 548)
+    $btnDone.Size = New-Object System.Drawing.Size(140, 30)
+    $btnDone.Anchor = 'Bottom,Left'
+    $btnDone.Enabled = $false
+    $script:CfBtnDone = $btnDone
+    $btnDone.add_Click({
+        $out = Invoke-Git $script:CfRepo @('commit', '--no-edit')
+        if ($out) { Add-Log $out }
+        if ($script:GitExit -ne 0) {
+            [void][System.Windows.Forms.MessageBox]::Show('合并提交失败，看主窗口日志', '提示', 'OK', 'Warning')
+            return
+        }
+        $script:CfResult = 'resolved'
+        $script:CfDlg.Close()
+    })
+
+    $btnAbort = New-Object System.Windows.Forms.Button
+    $btnAbort.Text = '放弃合并'
+    $btnAbort.ForeColor = [System.Drawing.Color]::Firebrick
+    $btnAbort.Location = New-Object System.Drawing.Point(748, 548)
+    $btnAbort.Size = New-Object System.Drawing.Size(140, 30)
+    $btnAbort.Anchor = 'Bottom,Left'
+    $btnAbort.add_Click({
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            '放弃本次合并？（git merge --abort，回到合并前状态，已做的冲突处理丢弃）',
+            '确认', 'YesNo', 'Question')
+        if ($ans -ne 'Yes') { return }
+        $out = Invoke-Git $script:CfRepo @('merge', '--abort')
+        if ($out) { Add-Log $out }
+        $script:CfResult = 'aborted'
+        $script:CfDlg.Close()
+    })
+
+    $btnFinal = New-Object System.Windows.Forms.Button
+    $btnFinal.Text = '查看全部最终改动'
+    $btnFinal.Location = New-Object System.Drawing.Point(260, 586)
+    $btnFinal.Size = New-Object System.Drawing.Size(200, 30)
+    $btnFinal.Anchor = 'Bottom,Left'
+    $btnFinal.add_Click({
+        $stat = @((Invoke-Git $script:CfRepo @('diff', '--cached', '--stat')) -split "`r`n")
+        $diff = @((Invoke-Git $script:CfRepo @('diff', '--cached')) -split "`r`n")
+        Show-DiffDialog "本次合并将提交的全部改动（相对 $($script:CfOurs)，含已解决文件）" (@($stat) + @('') + $diff)
+    })
+
+    $dlg.Controls.AddRange(@($tip, $list, $rtb, $btnOursF, $btnTheirsF, $btnAI, $btnOursAll, $btnTheirsAll, $btnDone, $btnAbort, $btnFinal))
+    Refresh-ConflictList
+    [void]$dlg.ShowDialog($form)
+    # 兜底：直接点 X 关窗等于放弃，把没收尾的合并回退掉
+    if ($script:CfResult -ne 'resolved') { $null = Invoke-Git $Repo @('merge', '--abort') }
+    return $script:CfResult
+}
+
+# 还原最近一次合并：未推送 → reset 回合并前；已推送 → 安全的 revert（生成反向提交）
+function Invoke-UndoMerge {
+    $repo = Get-SelectedRepo
+    if (-not $repo) { return }
+    $name = $projectBox.SelectedItem
+    $current = Invoke-Git $repo @('rev-parse', '--abbrev-ref', 'HEAD')
+    # HEAD 必须是合并提交（有两个父提交）才有"合并"可还原
+    $parents = @((Invoke-Git $repo @('rev-list', '--parents', '-n', '1', 'HEAD')) -split '\s+')
+    if ($parents.Count -lt 3) {
+        # 合并提交往往在目标分支上（合并完工具会切回开发分支）——看看所选分支是不是它
+        $sel = Get-SelectedBranch
+        if ($sel -and $sel -ne $current) {
+            $selParents = @((Invoke-Git $repo @('rev-list', '--parents', '-n', '1', $sel)) -split '\s+')
+            if ($script:GitExit -eq 0 -and $selParents.Count -ge 3) {
+                $ans = [System.Windows.Forms.MessageBox]::Show(
+                    "当前分支（$current）最新提交不是合并提交，但所选分支 $sel 的最新提交是。`r`n切换到 $sel 再还原那次合并吗？",
+                    '还原合并', 'YesNo', 'Question')
+                if ($ans -eq 'Yes') {
+                    Invoke-Switch
+                    if ((Invoke-Git $repo @('rev-parse', '--abbrev-ref', 'HEAD')) -eq $sel) { Invoke-UndoMerge }
+                    return
+                }
+            }
+        }
+        Add-Log "[$name] 当前分支（$current）最新提交不是合并提交，没有可还原的合并（还原要在合并的目标分支上做：合进了 main 就先切到 main）"
+        return
+    }
+    $subject = Invoke-Git $repo @('log', '-1', '--pretty=%s')
+    $dirty = Invoke-Git $repo @('status', '--porcelain')
+    if ($dirty) {
+        Add-Log '!! 工作区有未提交修改，先处理掉（提交/暂存）再还原合并，避免被 reset 一起冲掉'
+        return
+    }
+    # 判断这个合并是否已推送到远端
+    $pushed = [bool](Invoke-Git $repo @('branch', '-r', '--contains', 'HEAD'))
+    if (-not $pushed) {
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            "还原本地合并「$subject」？`r`n`r`n将执行 git reset --hard HEAD^1，分支回到合并前状态。`r`n该合并还没推送，本操作对别人无影响。",
+            '还原合并', 'YesNo', 'Warning')
+        if ($ans -ne 'Yes') { Add-Log "[$name] 已取消"; return }
+        Add-Log "[$name] git reset --hard HEAD^1 ..."
+        $out = Invoke-Git $repo @('reset', '--hard', 'HEAD^1')
+        if ($out) { Add-Log $out }
+        if ($script:GitExit -eq 0) { Add-Log "[$name] √ 已还原到合并前（$current）" } else { Add-Log '!! 还原失败，看上面输出' }
+    } else {
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            "合并「$subject」已经推送到远端，不能直接抹掉（会影响别人）。`r`n`r`n改用安全方式：git revert -m 1 生成一笔「反向提交」抵消这次合并，之后需要推送才对别人生效。`r`n继续吗？",
+            '还原已推送的合并', 'YesNo', 'Warning')
+        if ($ans -ne 'Yes') { Add-Log "[$name] 已取消"; return }
+        Add-Log "[$name] git revert -m 1 --no-edit HEAD ..."
+        $out = Invoke-Git $repo @('revert', '-m', '1', '--no-edit', 'HEAD')
+        if ($out) { Add-Log $out }
+        if ($script:GitExit -eq 0) {
+            Add-Log "[$name] √ 已生成反向提交（本地）。用「提交 / 推送当前分支」推上去才对别人生效"
+        } else {
+            Add-Log '!! revert 失败（可能有冲突），可执行 git revert --abort 回退'
+        }
+    }
+}
+
+# 合并主流程：当前分支 → 所选分支。没冲突一路走完，出冲突弹冲突处理窗
 function Invoke-Merge {
     $repo = Get-SelectedRepo
     if (-not $repo) { return }
@@ -974,6 +1436,7 @@ function Invoke-Merge {
         $out = Invoke-Git $repo @('fetch', '--prune')
         if ($out) { Add-Log $out }
         if ($script:GitExit -ne 0) { Add-Log '!! fetch 失败，已中止（检查网络/VPN）'; return }
+        $script:LastFetch[$name] = Get-Date
         # ③ 预览：没有新提交就不用合
         $commits = Invoke-Git $repo @('log', "origin/$target..$source", '--oneline')
         if (-not $commits) { Add-Log "[$name] $source 相对 origin/$target 没有新提交，不需要合并"; return }
@@ -1005,12 +1468,21 @@ function Invoke-Merge {
         $out = Invoke-Git $repo @('merge', $source)
         if ($out) { Add-Log $out }
         if ($script:GitExit -ne 0) {
-            Add-Log '!! 合并有冲突，自动回退（git merge --abort），目标分支没有被改动'
-            $null = Invoke-Git $repo @('merge', '--abort')
-            $null = Invoke-Git $repo @('switch', $source)
-            $lblCurrent.Text = "当前分支：$source"
-            Add-Log "[$name] 已切回 $source。冲突要手动处理：见 32 号文档 §4.2；或先在自己分支 git merge $target 把冲突消化掉再来合"
-            return
+            if ($out -notmatch 'CONFLICT') {
+                Add-Log '!! 合并失败（非冲突原因），回退并切回原分支'
+                $null = Invoke-Git $repo @('merge', '--abort')
+                $null = Invoke-Git $repo @('switch', $source)
+                $lblCurrent.Text = "当前分支：$source"
+                return
+            }
+            Add-Log "!! 合并产生冲突，弹出处理窗（绿=$target / 蓝=$source）"
+            if ((Show-ConflictDialog $repo $name $target $source) -ne 'resolved') {
+                Add-Log "[$name] 已放弃合并并回退，切回 $source"
+                $null = Invoke-Git $repo @('switch', $source)
+                $lblCurrent.Text = "当前分支：$source"
+                return
+            }
+            Add-Log "[$name] √ 冲突已解决，合并提交完成"
         }
         Add-Log "[$name] √ 合并完成（目前只在本地）"
         # ⑥ 推送确认
@@ -1078,7 +1550,13 @@ function Invoke-Pull {
             if ($stashed) { Restore-Stash $repo $name }
         } else {
             if ($out -match 'CONFLICT') {
-                Add-Log '!! 拉取产生合并冲突：到项目里解决冲突后提交；不想要这次合并就执行 git merge --abort 回退'
+                Add-Log "!! 拉取产生合并冲突，弹出处理窗（绿=$target 本地 / 蓝=origin/$target）"
+                if ((Show-ConflictDialog $repo $name $target "origin/$target") -eq 'resolved') {
+                    Add-Log "[$name] √ 冲突已解决，拉取合并完成"
+                    if ($stashed) { Restore-Stash $repo $name }
+                    return
+                }
+                Add-Log "[$name] 已放弃本次拉取合并，回到拉取前状态"
             } else {
                 Add-Log '!! 拉取失败，请看上面的 git 输出'
             }
@@ -1096,7 +1574,7 @@ $script:VisibleBranches = @()
 $script:CurrentBranch = ''
 $filterBox.add_TextChanged({ Apply-BranchFilter })
 $projectBox.add_SelectedIndexChanged({ Refresh-Branches $true })
-$btnRefresh.add_Click({ Refresh-Branches $true })
+$btnRefresh.add_Click({ Refresh-Branches $true $true })
 $btnPull.add_Click({ Invoke-Pull })
 $btnSwitch.add_Click({ Invoke-Switch })
 $btnMerge.add_Click({ Invoke-Merge })
@@ -1120,6 +1598,8 @@ $miLog.add_Click({
 })
 $miSync = $branchMenu.Items.Add('把该分支合并进当前分支（同步）')
 $miSync.add_Click({ Invoke-SyncMerge })
+$miUndo = $branchMenu.Items.Add('还原最近一次合并（撤销 merge）')
+$miUndo.add_Click({ Invoke-UndoMerge })
 $branchBox.ContextMenuStrip = $branchMenu
 $branchBox.add_MouseDown({
     param($s, $e)
